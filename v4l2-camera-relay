@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Camera relay for v4l2loopback, replacing v4l2-relayd for libcamera 0.7.0.
+
+Why (measured on a Dell XPS 14 DA14260, IPU7 + OV08F4):
+  - v4l2-relayd bases the input pipeline clock on the relay's age while libcamerasrc timestamps
+    start at 0: the delay before the first image grows with the relay uptime (~0.2 s per second)
+    and the pipeline runs ~5x too fast to "catch up";
+  - libcamera 0.7.0 cannot be restarted several times in the same process (no more frames, or
+    abort() from the 2nd session on).
+Here: the capture runs in a fresh gst-launch process per session (stdout = raw frames); the output
+appsrc timestamps the frames itself (do-timestamp); clients are detected with the same
+V4L2_EVENT_PRI_CLIENT_USAGE event as v4l2-relayd.
+
+Environment (EnvironmentFile of the v4l2-relayd@ service): VIDEOSRC (capture pipeline without a
+final element, must output FORMAT/WIDTH/HEIGHT), FORMAT (YUY2 only), WIDTH, HEIGHT, FRAMERATE,
+CARD_LABEL; optional: AWB=0 to disable the white balance.
+White balance: libcamera 0.7.0 has no tuning for the OV08F4 (green cast). A gray-world correction
+is applied on the chroma (U/V), smoothed and bounded to +-MAX_SHIFT, starting from a value measured
+on the reference machine (U +4, V +4).
+Risk: the device is visible even without a client (like v4l2-relayd); black placeholder frames.
+Remove once libcamera / ov08x40 are fixed.
+"""
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import shlex
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version("Gst", "1.0")
+from gi.repository import GLib, Gst  # noqa: E402
+
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix  # noqa: E402
+
+    fd_add, signal_add = GLibUnix.fd_add_full, GLibUnix.signal_add
+except (ValueError, ImportError):
+    fd_add, signal_add = GLib.unix_fd_add_full, GLib.unix_signal_add
+
+VIDIOC_SUBSCRIBE_EVENT = 0x4020565A
+VIDIOC_DQEVENT = 0x80885659
+V4L2_EVENT_PRIVATE_START = 0x08000000
+V4L2_EVENT_SUB_FL_SEND_INITIAL = 1
+LABEL_RE = re.compile(r"^[A-Za-z0-9 _.-]{1,64}$")
+GST_LAUNCH = "/usr/bin/gst-launch-1.0"
+AWB_INITIAL_SHIFT = (4.0, 4.0)
+AWB_MAX_SHIFT = 12.0
+AWB_SMOOTHING = 0.05
+
+
+class WhiteBalance:
+    """Gray-world correction on the chroma of a YUY2 frame (bytes Y0 U Y1 V)."""
+
+    def __init__(self) -> None:
+        import numpy
+
+        self.np = numpy
+        self.shift_u, self.shift_v = AWB_INITIAL_SHIFT
+
+    def apply(self, data: bytes) -> bytes:
+        np = self.np
+        frame = np.frombuffer(data, dtype=np.uint8).copy()
+        u, v = frame[1::4], frame[3::4]
+        target_u = 128.0 - float(u[::97].mean())
+        target_v = 128.0 - float(v[::97].mean())
+        self.shift_u += AWB_SMOOTHING * (min(max(target_u, -AWB_MAX_SHIFT), AWB_MAX_SHIFT) - self.shift_u)
+        self.shift_v += AWB_SMOOTHING * (min(max(target_v, -AWB_MAX_SHIFT), AWB_MAX_SHIFT) - self.shift_v)
+        frame[1::4] = np.clip(u.astype(np.int16) + round(self.shift_u), 0, 255).astype(np.uint8)
+        frame[3::4] = np.clip(v.astype(np.int16) + round(self.shift_v), 0, 255).astype(np.uint8)
+        return frame.tobytes()
+
+
+def need(name: str) -> str:
+    value = os.environ.get(name, "")
+    if not value:
+        raise SystemExit(f"ERROR: missing environment variable {name}")
+    return value
+
+
+def find_device(label: str) -> str:
+    if not LABEL_RE.fullmatch(label):
+        raise SystemExit(f"ERROR: invalid CARD_LABEL: {label!r}")
+    base = "/sys/devices/virtual/video4linux"
+    for entry in sorted(os.listdir(base)):
+        try:
+            with open(f"{base}/{entry}/name", encoding="utf-8") as fh:
+                if fh.read().strip() == label:
+                    return f"/dev/{entry}"
+        except OSError:
+            continue
+    raise SystemExit(f"ERROR: no v4l2loopback device labelled '{label}' (module loaded?)")
+
+
+class Relay:
+    def __init__(self) -> None:
+        if need("FORMAT") != "YUY2":
+            raise SystemExit("ERROR: only FORMAT=YUY2 is supported")
+        self.width = int(need("WIDTH"))
+        self.height = int(need("HEIGHT"))
+        self.framerate = need("FRAMERATE")
+        self.frame_size = self.width * self.height * 2
+        self.capture_args = [
+            GST_LAUNCH, "-q", *shlex.split(need("VIDEOSRC")), "!", "fdsink", "fd=1", "sync=false",
+        ]
+        self.device = find_device(need("CARD_LABEL"))
+        self.black = b"\x10\x80" * (self.width * self.height)
+        self.balance = WhiteBalance() if os.environ.get("AWB", "1") != "0" else None
+        self.child: subprocess.Popen[bytes] | None = None
+        self.last_camera_frame = 0.0
+        self.lock = threading.Lock()
+        self.loop = GLib.MainLoop()
+        self.appsrc, self.sink, self.pipeline = self.build_output()
+
+    def build_output(self) -> tuple[Gst.Element, Gst.Element, Gst.Pipeline]:
+        caps = (
+            f"video/x-raw,format=YUY2,width={self.width},height={self.height},"
+            f"framerate={self.framerate}"
+        )
+        pipeline = Gst.parse_launch(
+            f"appsrc name=src is-live=true format=time do-timestamp=true "
+            f"leaky-type=downstream max-bytes={self.frame_size * 4} caps={caps} ! "
+            f"videoconvert ! v4l2sink name=sink device={self.device} sync=false"
+        )
+        pipeline.get_bus().add_watch(GLib.PRIORITY_DEFAULT, self.on_bus)
+        return pipeline.get_by_name("src"), pipeline.get_by_name("sink"), pipeline
+
+    def on_bus(self, _bus: Gst.Bus, msg: Gst.Message) -> bool:
+        if msg.type == Gst.MessageType.ERROR:
+            err, dbg = msg.parse_error()
+            print(f"ERROR: output pipeline: {err.message} ({dbg})", file=sys.stderr, flush=True)
+            self.loop.quit()
+        return True
+
+    def push(self, data: bytes) -> None:
+        self.appsrc.emit("push-buffer", Gst.Buffer.new_wrapped(data))
+
+    def idle_frame(self) -> bool:
+        if time.monotonic() - self.last_camera_frame > 0.5:
+            self.push(self.black)
+        return True
+
+    def pump(self, child: subprocess.Popen[bytes]) -> None:
+        stream = child.stdout
+        assert stream is not None
+        while True:
+            data = stream.read(self.frame_size)
+            if len(data) < self.frame_size:
+                return
+            self.last_camera_frame = time.monotonic()
+            self.push(self.balance.apply(data) if self.balance else data)
+
+    def start_capture(self) -> None:
+        with self.lock:
+            if self.child is not None and self.child.poll() is None:
+                return
+            env = dict(os.environ, GST_DEBUG_NO_COLOR="1")
+            self.child = subprocess.Popen(self.capture_args, stdout=subprocess.PIPE, env=env)
+            threading.Thread(target=self.pump, args=(self.child,), daemon=True).start()
+            print("relay: session started", flush=True)
+
+    def stop_capture(self) -> None:
+        with self.lock:
+            child, self.child = self.child, None
+        if child is None:
+            return
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        self.last_camera_frame = 0.0
+        self.push(self.black)
+        print("relay: session ended", flush=True)
+
+    def on_event(self, fd: int, _cond: GLib.IOCondition) -> bool:
+        while True:
+            buf = bytearray(136)
+            try:
+                fcntl.ioctl(fd, VIDIOC_DQEVENT, buf, True)
+            except OSError:
+                return True
+            etype, = struct.unpack_from("I", buf, 0)
+            count, = struct.unpack_from("I", buf, 8)
+            pending, = struct.unpack_from("I", buf, 72)
+            if etype == V4L2_EVENT_PRIVATE_START:
+                if count:
+                    self.start_capture()
+                else:
+                    self.stop_capture()
+            if not pending:
+                return True
+
+    def watchdog(self) -> bool:
+        with self.lock:
+            dead = self.child is not None and self.child.poll() is not None
+        if dead:
+            print("relay: capture process exited, restarting it", file=sys.stderr, flush=True)
+            self.stop_capture()
+            self.start_capture()
+        return True
+
+    def run(self) -> int:
+        self.push(self.black)
+        self.pipeline.set_state(Gst.State.PLAYING)
+        _ret, state, _pending = self.pipeline.get_state(5 * Gst.SECOND)
+        if state != Gst.State.PLAYING:
+            raise SystemExit("ERROR: the output pipeline does not start")
+        fd = self.sink.get_property("device-fd")
+        sub = struct.pack("III5I", V4L2_EVENT_PRIVATE_START, 0, V4L2_EVENT_SUB_FL_SEND_INITIAL, 0, 0, 0, 0, 0)
+        try:
+            fcntl.ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, sub)
+        except OSError as exc:
+            raise SystemExit(f"ERROR: V4L2_EVENT_PRI_CLIENT_USAGE not supported: {exc}")
+        fd_add(GLib.PRIORITY_DEFAULT, fd, GLib.IOCondition.PRI, self.on_event)
+        GLib.timeout_add(200, self.idle_frame)
+        GLib.timeout_add_seconds(1, self.watchdog)
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal_add(GLib.PRIORITY_HIGH, sig, self.loop.quit)
+        print(f"relay: ready on {self.device}", flush=True)
+        self.loop.run()
+        self.stop_capture()
+        self.pipeline.set_state(Gst.State.NULL)
+        return 0
+
+
+def main() -> int:
+    Gst.init(None)
+    return Relay().run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

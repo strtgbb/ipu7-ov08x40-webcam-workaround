@@ -10,7 +10,11 @@ SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY_DEST="${RELAY_DEST:-/usr/local/sbin/v4l2-camera-relay}"
 CONF_DEST="${CONF_DEST:-/etc/v4l2-relayd.d/ipu7.conf}"
 DROPIN_DIR="${DROPIN_DIR:-/etc/systemd/system/v4l2-relayd@.service.d}"
-PACKAGES=(v4l2-relayd v4l2loopback-dkms gstreamer1.0-libcamera gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+MODULES_LOAD_DEST="${MODULES_LOAD_DEST:-/etc/modules-load.d/v4l2loopback.conf}"
+MODPROBE_DEST="${MODPROBE_DEST:-/etc/modprobe.d/v4l2loopback-ipu7.conf}"
+# v4l2loopback ships with the Ubuntu kernel modules (linux-modules-*-generic); do NOT add
+# v4l2loopback-dkms here: it builds an unsigned copy that breaks Secure Boot and kernel upgrades.
+PACKAGES=(v4l2-relayd gstreamer1.0-libcamera gstreamer1.0-plugins-base gstreamer1.0-plugins-good
   python3-gi gir1.2-gstreamer-1.0 python3-numpy)
 
 remove_pw=0
@@ -28,7 +32,8 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 command -v apt-get >/dev/null || { echo "ERROR: apt-get not found (Ubuntu/Debian required)" >&2; exit 1; }
-for f in v4l2-camera-relay ipu7.conf relay.conf dma-heap.conf; do
+for f in v4l2-camera-relay ipu7.conf relay.conf dma-heap.conf \
+         modules-load-v4l2loopback.conf modprobe-v4l2loopback-ipu7.conf; do
   [ -f "$SRC_DIR/$f" ] || { echo "ERROR: missing file: $SRC_DIR/$f" >&2; exit 1; }
 done
 if [ ! -d /sys/bus/pci/drivers/intel-ipu7 ] && [ "$force" -ne 1 ]; then
@@ -39,18 +44,25 @@ fi
 echo "==> Packages"
 apt-get install -y "${PACKAGES[@]}"
 
+install_conf() {  # install -D, but a differing existing file needs --force (kept as .bak)
+  local src="$1" dest="$2"
+  if [ -e "$dest" ] && ! cmp -s "$src" "$dest"; then
+    if [ "$force" -eq 1 ]; then
+      cp -p "$dest" "$dest.bak"
+      echo "    previous file saved as $dest.bak"
+    else
+      echo "ERROR: $dest already exists and differs; rerun with --force (saved as .bak)" >&2
+      exit 1
+    fi
+  fi
+  install -D -m 0644 "$src" "$dest"
+}
+
 echo "==> Relay and configuration"
 install -D -m 0755 "$SRC_DIR/v4l2-camera-relay" "$RELAY_DEST"
-if [ -e "$CONF_DEST" ] && ! cmp -s "$SRC_DIR/ipu7.conf" "$CONF_DEST"; then
-  if [ "$force" -eq 1 ]; then
-    cp -p "$CONF_DEST" "$CONF_DEST.bak"
-    echo "    previous config saved as $CONF_DEST.bak"
-  else
-    echo "ERROR: $CONF_DEST already exists and differs; rerun with --force (saved as .bak)" >&2
-    exit 1
-  fi
-fi
-install -D -m 0644 "$SRC_DIR/ipu7.conf" "$CONF_DEST"
+install_conf "$SRC_DIR/ipu7.conf" "$CONF_DEST"
+install_conf "$SRC_DIR/modules-load-v4l2loopback.conf" "$MODULES_LOAD_DEST"
+install_conf "$SRC_DIR/modprobe-v4l2loopback-ipu7.conf" "$MODPROBE_DEST"
 install -D -m 0644 "$SRC_DIR/relay.conf" "$DROPIN_DIR/relay.conf"
 install -D -m 0644 "$SRC_DIR/dma-heap.conf" "$DROPIN_DIR/dma-heap.conf"
 
@@ -63,7 +75,11 @@ fi
 
 echo "==> v4l2loopback device and service"
 if ! grep -qsx 'Virtual Camera' /sys/devices/virtual/video4linux/*/name; then
-  modprobe v4l2loopback exclusive_caps=1 card_label="Virtual Camera"
+  modprobe v4l2loopback || {
+    echo "ERROR: could not load v4l2loopback; it ships with the kernel modules" >&2
+    echo "(package linux-modules-\$(uname -r)-generic), no extra install needed." >&2
+    exit 1
+  }
 fi
 systemctl daemon-reload
 systemctl restart v4l2-relayd

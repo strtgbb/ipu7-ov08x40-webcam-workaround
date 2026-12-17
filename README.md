@@ -1,15 +1,17 @@
 # Webcam workaround for Intel IPU7 + OmniVision OV08F4 laptops (Ubuntu 26.04)
 
-Makes the built-in webcam usable in video calls on laptops such as the **Dell XPS 14 DA14260**
-(Panther Lake, IPU7, sensor `OVTI08F4` / `ov08x40`) under Ubuntu 26.04, until the upstream fixes land.
+Makes the built-in webcam usable in video calls on laptops such as the **Dell XPS 14 DA14260** and
+**Dell XPS 16 DA16260** (Panther Lake, IPU7, sensor `OVTI08F4` / `ov08x40`) under Ubuntu 26.04,
+until the upstream fixes land.
 It exposes the camera as a regular V4L2 device named **"Virtual Camera"** (v4l2loopback), started only
 when an application opens it.
 
-> **Status** — verified on one machine: Dell XPS 14 DA14260, BIOS 1.8.2, Ubuntu 26.04.1, kernel
-> 7.0.0-42-generic, libcamera 0.7.0-1ubuntu2, with **Brave and Chromium (snap)** (`getUserMedia`:
-> 1280x720@30, successive open/close cycles at ~0.9 s each, also after long idle periods).
-> **Firefox is not supported/tested.** `install.sh` has only been syntax-checked (`bash -n`); the same
-> steps were applied manually on the reference machine. No real video-call service (Meet/Teams/Zoom)
+> **Status** — **Original project** verified on: Dell XPS 14 DA14260, BIOS 1.8.2, Ubuntu 26.04.1, kernel 7.0.0-42-generic,
+> libcamera 0.7.0-1ubuntu2, with **Brave and Chromium (snap)** (`getUserMedia`:
+> 1280x720@30, successive open/close cycles at ~0.9 s each, also after long idle periods);
+> and **this fork** verified on Dell XPS 16 DA16260 (IPU7 `8086:b05d`, subsystem `1028:0dba`), Ubuntu 26.04.1, kernel
+> 7.0.0-48-generic, with **Zoom**. **Firefox** also works after a reboot.
+> No real video-call service (Meet/Teams/Zoom)
 > has been tested yet. Use at your own risk, read the scripts first (they run as root).
 
 ## The problem (three upstream issues)
@@ -39,6 +41,8 @@ Other known limitations: image rotated by 180 degrees, green cast (no `ov08x40` 
 - Adds a systemd drop-in allowing `/dev/dma_heap` (`DeviceAllow=char-dma_heap rw`): the service's
   `DevicePolicy=closed` otherwise makes libcamera log `Could not open any dma-buf provider`, disable
   its software ISP and fail format negotiation.
+- Loads `v4l2loopback` at every boot with the right options (`/etc/modules-load.d/v4l2loopback.conf`
+  + `/etc/modprobe.d/v4l2loopback-ipu7.conf`), so the device also exists after a reboot.
 - Optionally removes `pipewire-libcamera` so PipeWire never starts the libcamera pipeline.
 
 Other pitfalls handled in `ipu7.conf`: `v4l2-relayd` cannot parse a bare caps string at the end of a
@@ -50,10 +54,13 @@ pipeline (`no element "video"`), hence `capsfilter caps=...`.
 sudo ./install.sh --remove-pipewire-libcamera
 ```
 
-It installs `v4l2-relayd v4l2loopback-dkms gstreamer1.0-libcamera gstreamer1.0-plugins-base
-gstreamer1.0-plugins-good python3-gi gir1.2-gstreamer-1.0 python3-numpy`, copies the relay to
-`/usr/local/sbin`, the config to `/etc/v4l2-relayd.d/ipu7.conf`, two systemd drop-ins to
-`/etc/systemd/system/v4l2-relayd@.service.d/`, loads `v4l2loopback` and restarts the service.
+It installs `v4l2-relayd gstreamer1.0-libcamera gstreamer1.0-plugins-base
+gstreamer1.0-plugins-good python3-gi gir1.2-gstreamer-1.0 python3-numpy` (v4l2loopback ships with
+the kernel modules — deliberately no `v4l2loopback-dkms`: it builds an unsigned copy that breaks
+Secure Boot and kernel upgrades), copies the relay to `/usr/local/sbin`, the config to
+`/etc/v4l2-relayd.d/ipu7.conf`, two systemd drop-ins to `/etc/systemd/system/v4l2-relayd@.service.d/`
+and the persistence files to `/etc/modules-load.d/` and `/etc/modprobe.d/`, loads `v4l2loopback` and
+restarts the service.
 Use `--force` to overwrite an existing `ipu7.conf` (saved as `.bak`) or to proceed without a detected
 `intel-ipu7` driver. Snap browsers need the `camera` interface connected (default).
 
@@ -102,5 +109,18 @@ sudo apt install pipewire-libcamera   # if you removed it
 
 ## When to remove it
 
-When the kernel hides the binned mode (LP #2172303) and libcamera/`v4l2-relayd` are fixed in Ubuntu,
-run `sudo ./uninstall.sh`.
+Retire this workaround when the fixes land in Ubuntu — subscribe to:
+
+- **LP #2172303** / **LP #2191577** — kernel hides the broken 1928x1088 binned mode (the root cause);
+- **LP #2169473** — libcamera tuning/AGC for ov08x40 (removes the grey cast that `AutoLevels`/`SAT`
+  patch around, and the residual green tint they cannot reach);
+- **LP #2172582** — `v4l2-relayd` + libcamera (only if you prefer `v4l2-relayd` over this relay).
+
+Then remove and go back to the PipeWire stack (which is safe once the binned mode is gone):
+
+```bash
+sudo ./uninstall.sh                # also removes the /etc/modules-load.d and /etc/modprobe.d files
+sudo apt install pipewire-libcamera
+```
+
+Reboot (or `rmmod v4l2loopback`) to drop the Virtual Camera device.
